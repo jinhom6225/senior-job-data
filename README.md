@@ -43,8 +43,9 @@ https://jinhom6225.github.io/senior-job-data/jobs_v1.json
 
 - `.github/workflows/build-jobs.yml`이 하루 3번(한국 시각 06:17, 12:17, 18:17) 돌고 `python -I scripts/build_jobs.py`로 파일을 만듭니다. 단위 테스트가 먼저 돌고, 바뀐 경우만 `docs/jobs_v1.json`과 `cache/details_v1.json`을 커밋합니다.
 - 안전장치(guard): 결과가 0건이거나 직전 개수의 30% 미만이면 이전 파일을 그대로 두고 실행을 실패 처리합니다. 수집 도중 API 오류가 나도 일부만 담은 파일로 덮어쓰지 않습니다.
-- 원문 링크 규칙(R5): 원문 페이지가 오류 문구("일시적인 문제가 발생")나 404/410이면 오류로 세고, 2번 연속일 때만 `sourceUrl`을 `null`로 바꿉니다. 네트워크 오류·5xx는 "모름"으로 두고 다음 실행에서 다시 확인합니다.
-- 심장박동(R2): 공고가 안 바뀌어도 이전 `generatedAt`이 20시간보다 오래되면 파일을 새로 씁니다. 앱은 48시간이 지나면 오래됨 안내를 보여 주기 때문입니다.
+- 원문 링크 규칙: 원문 페이지가 오류 문구("일시적인 문제가 발생")나 404/410이면 오류로 세고, 2번 연속일 때만 `sourceUrl`을 `null`로 바꿉니다. 네트워크 오류·5xx는 "모름"으로 두고 다음 실행에서 다시 확인합니다.
+- 링크 확인 상한: 한 번에 최대 60건만 확인합니다(오류 1회 → 한 번도 안 확인 → 오래된 순). 연속 5건이 "모름"이면 그 실행의 링크 확인을 멈춥니다. 확인하지 못한 공고는 이전 상태를 그대로 둡니다.
+- 심장박동: 공고가 안 바뀌어도 이전 `generatedAt`이 20시간보다 오래되면 파일을 새로 씁니다. 앱은 48시간이 지나면 오래됨 안내를 보여 주기 때문입니다.
 - 텔레그램 알림: 실패는 항상, 성공은 06:17 실행과 수동 실행에서만 보냅니다. 텔레그램 secret이 없으면 경고만 남기고 실패하지 않습니다.
 - `.github/workflows/keepalive.yml`이 매주 월요일 `build-jobs.yml`과 `keepalive.yml`을 다시 켜서 60일 비활동 정지를 막습니다.
 
@@ -54,7 +55,7 @@ https://jinhom6225.github.io/senior-job-data/jobs_v1.json
 - https://www.work24.go.kr (공고 원문)
 - https://www.kordi.or.kr
 
-## 저장소 secret (진호님이 직접 추가, 값은 이 저장소에 적지 않음)
+## 저장소 secret (저장소 관리자가 직접 추가, 값은 이 저장소에 적지 않음)
 
 Settings > Secrets and variables > Actions:
 
