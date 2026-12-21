@@ -18,6 +18,8 @@ MIN_KEEP_RATIO = 0.3
 LINK_RECHECK = timedelta(days=3)
 HEARTBEAT = timedelta(hours=20)
 LINK_GAP_SECONDS = 2.0
+LINK_CONFIRM_SECONDS = 10.0
+ERROR_STREAK_HIDES = 2
 ROWS = 100
 
 
@@ -114,8 +116,10 @@ def _fetch_active(client, today: date, days: int, max_pages: int, stats: dict) -
 def _read_previous(path: pathlib.Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError:
         return None
+    except ValueError as exc:
+        raise ValueError(f"corrupt previous file {path.name}: {exc}") from None
     return data if isinstance(data, dict) else None
 
 
@@ -135,27 +139,48 @@ def _refresh_details(client, active: dict, cache: dict, now_kst: datetime, stats
             "phone": (raw.get("clerkContt") or "").strip() or None,
             "headcount": _headcount(raw.get("clltPrnnum")),
             "target": (raw.get("etcItm") or "").strip() or None,
-            "linkOk": True, "linkCheckedAt": None, "detailFetchedAt": stamp,
+            "linkOk": True, "linkErrorStreak": 0, "linkCheckedAt": None, "detailFetchedAt": stamp,
         }
+
+
+def link_streak(entry: dict) -> int:
+    """Consecutive error results; entries from before the streak existed migrate from linkOk."""
+    streak = entry.get("linkErrorStreak")
+    if isinstance(streak, int):
+        return streak
+    return 1 if entry.get("linkOk") is False else 0
+
+
+def _due(entry: dict, now_kst: datetime) -> bool:
+    if link_streak(entry) == 1:
+        return True  # unconfirmed error: recheck every run
+    checked = entry.get("linkCheckedAt")
+    return not checked or now_kst - datetime.fromisoformat(checked) >= LINK_RECHECK
+
+
+def _confirmed_check(url: str, link_opener, sleep) -> bool | None:
+    result = check_link(url, opener=link_opener)
+    if result is False:
+        sleep(LINK_CONFIRM_SECONDS)
+        result = check_link(url, opener=link_opener)
+    return result
 
 
 def _refresh_links(active: dict, cache: dict, now_kst: datetime, link_opener, sleep, stats: dict) -> None:
     called = False
     for job_id in active:
         entry = cache.get(job_id)
-        if entry is None:
-            continue
-        checked = entry.get("linkCheckedAt")
-        if checked and now_kst - datetime.fromisoformat(checked) < LINK_RECHECK:
+        if entry is None or not _due(entry, now_kst):
             continue
         if called:
             sleep(LINK_GAP_SECONDS)
         called = True
-        result = check_link(source_url(job_id), opener=link_opener)
+        result = _confirmed_check(source_url(job_id), link_opener, sleep)
         stats["linksChecked"] += 1
         if result is None:
             continue  # unknown: keep the cached answer, recheck next run
-        entry["linkOk"] = result
+        entry["linkErrorStreak"] = 0 if result else link_streak(entry) + 1
+        entry["linkOk"] = entry["linkErrorStreak"] < ERROR_STREAK_HIDES
         entry["linkCheckedAt"] = now_kst.isoformat(timespec="seconds")
 
 
@@ -178,7 +203,8 @@ def run(client, paths: Paths, today: date, now_kst: datetime, days: int = 90, ma
 
     active = _fetch_active(client, today, days, max_pages, stats)  # ApiError propagates: nothing written
     stats["active"] = len(active)
-    guard(len(active), prev.get("count") if prev else None)
+    prev_items = prev.get("items") if prev else None
+    guard(len(active), len(prev_items) if isinstance(prev_items, list) else None)
 
     old_cache = cache_mod.load(paths.cache)
     cache = {k: dict(v) for k, v in old_cache.items() if k in active}
@@ -191,7 +217,7 @@ def run(client, paths: Paths, today: date, now_kst: datetime, days: int = 90, ma
         entry = cache.get(job_id)
         detail = None if entry is None else {"clerkContt": entry["phone"], "clltPrnnum": entry["headcount"],
                                              "etcItm": entry["target"]}
-        link_ok = True if entry is None else entry.get("linkOk", True)
+        link_ok = True if entry is None else link_streak(entry) < ERROR_STREAK_HIDES
         items.append(to_output_item(row, detail, link_ok, regions, employment))
     items.sort(key=lambda i: (_neg(i["startDate"]), i["id"]))
 

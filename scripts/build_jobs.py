@@ -34,7 +34,7 @@ def main(argv=None) -> int:
                         ROOT / "data" / "regions_v1.json", ROOT / "data" / "employment_types.json")
     try:
         stats = build.run(ApiClient(key), paths, today, now)
-    except (ApiError, build.GuardError) as exc:
+    except (ApiError, build.GuardError, ValueError) as exc:
         print(redact(f"error: {exc}", key), file=sys.stderr)
         return 1
     verb = "wrote" if stats["wrote"] else "cache unchanged"

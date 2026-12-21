@@ -24,7 +24,10 @@ def load(path) -> dict[str, dict]:
     path = pathlib.Path(path)
     if not path.exists():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"corrupt cache {path.name}: {exc}") from None
     return data if isinstance(data, dict) else {}
 
 

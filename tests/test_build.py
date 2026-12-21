@@ -192,23 +192,112 @@ class BuildTest(unittest.TestCase):
         self.go(self.one_page(job("A")), now=NOW + timedelta(days=4), link_opener=opener)
         self.assertEqual(len(calls), 2)
 
-    def test_link_error_page_hides_source_url(self):
-        bad = lambda r, timeout=None: FakeResponse(read("work24_error.html"))
-        stats = self.go(self.one_page(job("A")), link_opener=bad)
-        item = json.loads(self.paths.jobs.read_text(encoding="utf-8"))["items"][0]
-        self.assertIsNone(item["sourceUrl"])
+    def seq_opener(self, *bodies):
+        calls = []
+        pages = list(bodies)
+
+        def opener(r, timeout=None):
+            calls.append(r.full_url)
+            return FakeResponse(read(pages.pop(0) if len(pages) > 1 else pages[0]))
+
+        opener.calls = calls
+        return opener
+
+    def first_item(self):
+        return json.loads(self.paths.jobs.read_text(encoding="utf-8"))["items"][0]
+
+    def test_false_then_true_in_run_counts_ok(self):
+        opener = self.seq_opener("work24_error.html", "work24_ok.html")
+        stats = self.go(self.one_page(job("A")), link_opener=opener)
+        self.assertEqual(len(opener.calls), 2)
+        self.assertIn(10.0, self.sleeps)
+        entry = cache_mod.load(self.paths.cache)["A"]
+        self.assertEqual((entry["linkErrorStreak"], entry["linkOk"]), (0, True))
+        self.assertEqual(stats["linkFalse"], 0)
+
+    def test_two_false_in_run_counts_error_streak_1_url_kept(self):
+        opener = self.seq_opener("work24_error.html")
+        stats = self.go(self.one_page(job("A")), link_opener=opener)
+        self.assertEqual(len(opener.calls), 2)
+        entry = cache_mod.load(self.paths.cache)["A"]
+        self.assertEqual(entry["linkErrorStreak"], 1)
+        self.assertEqual(self.first_item()["sourceUrl"], source_url("A"))
+        self.assertEqual(stats["linkFalse"], 0)
+
+    def test_streak_1_rechecked_next_run(self):
+        opener = self.seq_opener("work24_error.html")
+        self.go(self.one_page(job("A")), link_opener=opener)
+        n = len(opener.calls)
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=3), link_opener=opener)
+        self.assertEqual(len(opener.calls), n + 2)
+
+    def test_streak_2_nulls_source_url(self):
+        opener = self.seq_opener("work24_error.html")
+        self.go(self.one_page(job("A")), link_opener=opener)
+        stats = self.go(self.one_page(job("A")), now=NOW + timedelta(hours=3), link_opener=opener)
+        entry = cache_mod.load(self.paths.cache)["A"]
+        self.assertEqual((entry["linkErrorStreak"], entry["linkOk"]), (2, False))
+        self.assertIsNone(self.first_item()["sourceUrl"])
         self.assertEqual(stats["linkFalse"], 1)
+        # streak 2: rechecked only after 3 days
+        n = len(opener.calls)
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=6), link_opener=opener)
+        self.assertEqual(len(opener.calls), n)
+        self.go(self.one_page(job("A")), now=NOW + timedelta(days=4), link_opener=opener)
+        self.assertEqual(len(opener.calls), n + 2)
+
+    def test_ok_resets_streak(self):
+        bad = self.seq_opener("work24_error.html")
+        self.go(self.one_page(job("A")), link_opener=bad)
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=3), link_opener=bad)
+        good = self.seq_opener("work24_ok.html")
+        self.go(self.one_page(job("A")), now=NOW + timedelta(days=4), link_opener=good)
+        entry = cache_mod.load(self.paths.cache)["A"]
+        self.assertEqual((entry["linkErrorStreak"], entry["linkOk"]), (0, True))
+        self.assertEqual(self.first_item()["sourceUrl"], source_url("A"))
+
+    def test_migration_false_without_streak_is_streak_1(self):
+        cache_mod.save(self.paths.cache, {"A": {"phone": None, "headcount": None, "target": None,
+                                                "linkOk": False, "linkCheckedAt": NOW.isoformat(timespec="seconds"),
+                                                "detailFetchedAt": NOW.isoformat()}})
+        opener = self.seq_opener("work24_error.html")
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=1), link_opener=opener)
+        self.assertEqual(len(opener.calls), 2)  # streak 1 is rechecked immediately
+        self.assertEqual(cache_mod.load(self.paths.cache)["A"]["linkErrorStreak"], 2)
+        self.assertIsNone(self.first_item()["sourceUrl"])
+
+    def test_migration_false_shows_url_before_recheck(self):
+        cache_mod.save(self.paths.cache, {"A": {"phone": None, "headcount": None, "target": None,
+                                                "linkOk": False, "linkCheckedAt": NOW.isoformat(timespec="seconds"),
+                                                "detailFetchedAt": NOW.isoformat()}})
+        down = lambda r, timeout=None: (_ for _ in ()).throw(TimeoutError())
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=1), link_opener=down)
+        self.assertEqual(self.first_item()["sourceUrl"], source_url("A"))
 
     def test_link_unknown_keeps_cached_answer_and_rechecks(self):
         def down(r, timeout=None):
             raise TimeoutError()
 
-        self.go(self.one_page(job("A")), link_opener=lambda r, timeout=None: FakeResponse(read("work24_error.html")))
+        bad = self.seq_opener("work24_error.html")
+        self.go(self.one_page(job("A")), link_opener=bad)
+        self.go(self.one_page(job("A")), now=NOW + timedelta(hours=3), link_opener=bad)  # streak 2
         self.go(self.one_page(job("A")), now=NOW + timedelta(days=4), link_opener=down)
-        item = json.loads(self.paths.jobs.read_text(encoding="utf-8"))["items"][0]
-        self.assertIsNone(item["sourceUrl"])  # cached False kept
+        self.assertIsNone(self.first_item()["sourceUrl"])  # cached streak kept
         entry = cache_mod.load(self.paths.cache)["A"]
-        self.assertEqual(entry["linkCheckedAt"], NOW.isoformat(timespec="seconds"))  # not advanced
+        self.assertEqual(entry["linkCheckedAt"], (NOW + timedelta(hours=3)).isoformat(timespec="seconds"))
+
+    def test_corrupt_cache_raises_value_error(self):
+        self.paths.cache.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.go(self.one_page(job("A")))
+
+    def test_guard_uses_items_length_not_count_field(self):
+        self.go(self.one_page(*[job(f"J{i}") for i in range(10)]))
+        data = json.loads(self.paths.jobs.read_text(encoding="utf-8"))
+        data["count"] = 1
+        self.paths.jobs.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(GuardError):
+            self.go(self.one_page(job("J1"), job("J2")))
 
     def test_link_unknown_for_new_item_defaults_ok(self):
         def down(r, timeout=None):

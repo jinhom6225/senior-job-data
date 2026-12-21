@@ -26,6 +26,10 @@ class TagsTest(unittest.TestCase):
         self.assertEqual(tags_for("보안대원 모집(대학교/격일제)"), ["경비/관리"])
         self.assertEqual(tags_for("성남현대아파트 관리소장 구인"), ["경비/관리"])
 
+    def test_bus_and_freight_drivers(self):
+        self.assertEqual(tags_for("시내버스기사 모집"), ["운전/배송"])
+        self.assertEqual(tags_for("화물기사 구함"), ["운전/배송"])
+
     def test_order_constant(self):
         self.assertEqual(TAG_ORDER, ["경비/관리", "미화/청소", "요양/돌봄", "조리/주방", "운전/배송", "사무/안내"])
 
