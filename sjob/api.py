@@ -1,4 +1,5 @@
 """Client for the data.go.kr SenuriService job API (15015153). Never leaks the key."""
+import http.client
 import time
 import urllib.error
 import urllib.parse
@@ -52,7 +53,7 @@ class ApiClient:
                 self._sleep(RETRY_SLEEPS[attempt - 1])
             try:
                 return self._fetch(request)
-            except (urllib.error.URLError, OSError, ValueError) as exc:
+            except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     exc.close()
                 last = f"{type(exc).__name__}: {exc}"

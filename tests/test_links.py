@@ -1,3 +1,4 @@
+import http.client
 import io
 from email.message import Message
 import unittest
@@ -44,6 +45,29 @@ class LinksTest(unittest.TestCase):
         self.assertIs(check_link(URL, opener=raiser(404)), False)
         self.assertIs(check_link(URL, opener=raiser(410)), False)
         self.assertIsNone(check_link(URL, opener=raiser(500)))
+
+    def test_check_link_http_client_errors_are_none(self):
+        def opener(r, timeout=None):
+            raise http.client.BadStatusLine("x")
+
+        self.assertIsNone(check_link(URL, opener=opener))
+
+        class Truncated(FakeResponse):
+            def read(self, n=-1):
+                raise http.client.IncompleteRead(b"")
+
+        self.assertIsNone(check_link(URL, opener=lambda r, timeout=None: Truncated("")))
+
+    def test_check_link_reads_at_most_2mb(self):
+        sizes = []
+
+        class Spy(FakeResponse):
+            def read(self, n=-1):
+                sizes.append(n)
+                return b"ok"
+
+        check_link(URL, opener=lambda r, timeout=None: Spy(""))
+        self.assertEqual(sizes, [2_000_000])
 
 
 if __name__ == "__main__":

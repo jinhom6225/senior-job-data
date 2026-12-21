@@ -16,8 +16,8 @@ class FakeResponse:
         self._body = body.encode("utf-8")
         self.status = status
 
-    def read(self):
-        return self._body
+    def read(self, amt=-1):
+        return self._body if amt is None or amt < 0 else self._body[:amt]
 
     def getcode(self):
         return self.status

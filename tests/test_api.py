@@ -1,3 +1,4 @@
+import http.client
 import io
 from email.message import Message
 import unittest
@@ -104,6 +105,29 @@ class ClientTest(unittest.TestCase):
             return FakeResponse("<ok/>")
 
         self.assertEqual(self.make(opener).list_page(1), "<ok/>")
+
+    def test_incomplete_read_retries_then_api_error(self):
+        calls = []
+
+        class Truncated(FakeResponse):
+            def read(self, amt=-1):
+                raise http.client.IncompleteRead(b"")
+
+        def opener(req, timeout=None):
+            calls.append(1)
+            return Truncated("")
+
+        with self.assertRaises(ApiError):
+            self.make(opener).list_page(1)
+        self.assertEqual(len(calls), 3)
+        self.assertIn(2.0, self.sleeps)
+
+    def test_bad_status_line_is_api_error(self):
+        def opener(req, timeout=None):
+            raise http.client.BadStatusLine("x")
+
+        with self.assertRaises(ApiError):
+            self.make(opener).detail("X")
 
 
 if __name__ == "__main__":
