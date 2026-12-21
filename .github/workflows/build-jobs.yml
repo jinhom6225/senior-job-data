@@ -1,0 +1,127 @@
+name: Build jobs data
+
+# Builds docs/jobs_v1.json (and cache/details_v1.json) from the data.go.kr
+# job API three times a day and sends Telegram notices:
+#   - every failure, and a success summary only for the 06:17 KST run and
+#     manual runs (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID; warning if unset)
+# The weekly keepalive.yml re-enables this workflow so GitHub's 60-day
+# inactivity pause never applies. Never turn on shell tracing here.
+
+on:
+  schedule:
+    # UTC 21,03,09 = KST 06,12,18, at :17 rather than on the hour.
+    # The 06:17 KST entry is its own line so the success notice can be
+    # limited to it (github.event.schedule).
+    - cron: "17 21 * * *"
+    - cron: "17 3,9 * * *"
+  workflow_dispatch:
+    inputs:
+      force_fail:
+        description: "Fail before building (checks the failure notice)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build-jobs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - name: Forced failure
+        if: inputs.force_fail
+        run: |
+          echo "force_fail=true: failing on purpose to check the Telegram failure notice"
+          exit 1
+
+      - name: Check secret
+        env:
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: |
+          if [ -z "$DATA_GO_KR_API_KEY" ]; then
+            echo "::error::Repository secret DATA_GO_KR_API_KEY is not set. Add it under Settings > Secrets and variables > Actions > New repository secret."
+            exit 1
+          fi
+
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python -I -m unittest discover -s tests -v
+
+      # build_jobs.py redacts the key from everything it prints; only its
+      # final "... stats={...}" line goes into the Telegram notice.
+      - name: Build jobs
+        id: build
+        env:
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/build.log"
+          python -I scripts/build_jobs.py --verbose 2>&1 | tee "${log}"
+          stats="$(grep -E '^(wrote|cache unchanged).* stats=[{].*[}]$' "${log}" | tail -1 | sed 's/.* stats=//' || true)"
+          echo "stats=${stats}" >> "${GITHUB_OUTPUT}"
+
+      - name: Commit data if changed
+        id: commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "$(git status --porcelain -- docs/jobs_v1.json cache/details_v1.json)" ]; then
+            echo "Data unchanged."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/jobs_v1.json cache/details_v1.json
+          git commit -m "chore: update jobs data $(TZ=Asia/Seoul date +%Y-%m-%dT%H:%M%z)"
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git pull --rebase --quiet "${remote}" main
+          git push --quiet "${remote}" HEAD:main
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      # Failures always; success only for the 06:17 KST schedule and manual runs.
+      - name: Telegram notice
+        if: >-
+          always() && (job.status != 'success'
+          || github.event_name == 'workflow_dispatch'
+          || github.event.schedule == '17 21 * * *')
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATUS: ${{ job.status }}
+          STATS: ${{ steps.build.outputs.stats }}
+          CHANGED: ${{ steps.commit.outputs.changed }}
+          TRIGGER: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "${STATUS}" = "success" ]; then
+            text="$(printf 'senior-job-data 데이터 생성 ✅\n%s\n데이터 변경: %s\n실행: %s' \
+              "${STATS:-요약 없음}" "${CHANGED:-false}" "${TRIGGER}")"
+          else
+            text="$(printf '❌ senior-job-data 데이터 생성 실패 (%s, %s)\n%s' "${STATUS}" "${TRIGGER}" "${RUN_URL}")"
+          fi
+          echo "${text}"
+          if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set; Telegram notices are off"
+            exit 0
+          fi
+          curl --silent --show-error --fail --max-time 15 -o /dev/null \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            || echo "::warning::Telegram send failed"
