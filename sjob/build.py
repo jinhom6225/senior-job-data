@@ -20,6 +20,8 @@ HEARTBEAT = timedelta(hours=20)
 LINK_GAP_SECONDS = 2.0
 LINK_CONFIRM_SECONDS = 10.0
 ERROR_STREAK_HIDES = 2
+LINK_CHECKS_PER_RUN = 60
+LINK_UNKNOWN_BREAKER = 5
 ROWS = 100
 
 
@@ -110,6 +112,8 @@ def _fetch_active(client, today: date, days: int, max_pages: int, stats: dict) -
         oldest = min((_ymd(r.get("frDd", "")) or today for r in rows), default=today)
         if oldest < cutoff or page * ROWS >= parse_total_count(xml):
             break
+    else:
+        raise GuardError(f"max_pages={max_pages} exhausted before the {days}-day cutoff; keeping previous file")
     return found
 
 
@@ -151,11 +155,28 @@ def link_streak(entry: dict) -> int:
     return 1 if entry.get("linkOk") is False else 0
 
 
+def _checked_at(entry: dict) -> datetime | None:
+    """Timezone-aware linkCheckedAt, or None when missing, corrupt or naive."""
+    try:
+        value = datetime.fromisoformat(entry.get("linkCheckedAt"))
+    except (TypeError, ValueError):
+        return None
+    return value if value.tzinfo is not None else None
+
+
 def _due(entry: dict, now_kst: datetime) -> bool:
     if link_streak(entry) == 1:
         return True  # unconfirmed error: recheck every run
-    checked = entry.get("linkCheckedAt")
-    return not checked or now_kst - datetime.fromisoformat(checked) >= LINK_RECHECK
+    checked = _checked_at(entry)
+    return checked is None or now_kst - checked >= LINK_RECHECK
+
+
+def _check_order(entry: dict) -> tuple:
+    """Streak-1 entries first, then never (or unreadably) checked, then oldest check first."""
+    if link_streak(entry) == 1:
+        return (0, "")
+    checked = _checked_at(entry)
+    return (1, "") if checked is None else (2, checked.isoformat())
 
 
 def _confirmed_check(url: str, link_opener, sleep) -> bool | None:
@@ -166,22 +187,33 @@ def _confirmed_check(url: str, link_opener, sleep) -> bool | None:
     return result
 
 
-def _refresh_links(active: dict, cache: dict, now_kst: datetime, link_opener, sleep, stats: dict) -> None:
-    called = False
-    for job_id in active:
-        entry = cache.get(job_id)
-        if entry is None or not _due(entry, now_kst):
-            continue
-        if called:
+def _refresh_links(active: dict, cache: dict, now_kst: datetime, link_opener, sleep, stats: dict,
+                   log=None) -> None:
+    due = sorted((j for j in active if j in cache and _due(cache[j], now_kst)),
+                 key=lambda j: _check_order(cache[j]))
+    chosen = due[:LINK_CHECKS_PER_RUN]
+    stats["linksSkippedByCap"] = len(due) - len(chosen)
+    stats["linksSkippedByBreaker"] = 0
+    unknown_in_a_row = 0
+    for n, job_id in enumerate(chosen):
+        if unknown_in_a_row >= LINK_UNKNOWN_BREAKER:
+            stats["linksSkippedByBreaker"] = len(chosen) - n
+            break
+        if n:
             sleep(LINK_GAP_SECONDS)
-        called = True
+        entry = cache[job_id]
         result = _confirmed_check(source_url(job_id), link_opener, sleep)
         stats["linksChecked"] += 1
         if result is None:
+            unknown_in_a_row += 1
             continue  # unknown: keep the cached answer, recheck next run
+        unknown_in_a_row = 0
         entry["linkErrorStreak"] = 0 if result else link_streak(entry) + 1
         entry["linkOk"] = entry["linkErrorStreak"] < ERROR_STREAK_HIDES
         entry["linkCheckedAt"] = now_kst.isoformat(timespec="seconds")
+    if log:
+        log(f"links checked={stats['linksChecked']} skipped_by_cap={stats['linksSkippedByCap']} "
+            f"skipped_by_breaker={stats['linksSkippedByBreaker']}")
 
 
 def _needs_write(prev: dict | None, items: list[dict], now_kst: datetime) -> bool:
@@ -194,15 +226,17 @@ def _needs_write(prev: dict | None, items: list[dict], now_kst: datetime) -> boo
 
 
 def run(client, paths: Paths, today: date, now_kst: datetime, days: int = 90, max_pages: int = 30,
-        link_opener=urllib.request.urlopen, sleep=time.sleep) -> dict:
+        link_opener=urllib.request.urlopen, sleep=time.sleep, log=None) -> dict:
     stats = {"pages": 0, "listed": 0, "active": 0, "detailsFetched": 0, "detailErrors": 0,
-             "linksChecked": 0, "wrote": False}
+             "linksChecked": 0, "linksSkippedByCap": 0, "linksSkippedByBreaker": 0, "wrote": False}
+    log = log or (lambda message: None)
     regions = RegionTable.load(paths.regions)
     employment = json.loads(pathlib.Path(paths.employment).read_text(encoding="utf-8"))
     prev = _read_previous(pathlib.Path(paths.jobs))
 
     active = _fetch_active(client, today, days, max_pages, stats)  # ApiError propagates: nothing written
     stats["active"] = len(active)
+    log(f"pages fetched={stats['pages']} listed={stats['listed']} active={stats['active']}")
     prev_items = prev.get("items") if prev else None
     guard(len(active), len(prev_items) if isinstance(prev_items, list) else None)
 
@@ -210,7 +244,8 @@ def run(client, paths: Paths, today: date, now_kst: datetime, days: int = 90, ma
     cache = {k: dict(v) for k, v in old_cache.items() if k in active}
     stats["pruned"] = len(old_cache) - sum(1 for k in old_cache if k in active)
     _refresh_details(client, active, cache, now_kst, stats)
-    _refresh_links(active, cache, now_kst, link_opener, sleep, stats)
+    log(f"details fetched={stats['detailsFetched']} errors={stats['detailErrors']}")
+    _refresh_links(active, cache, now_kst, link_opener, sleep, stats, log)
 
     items = []
     for job_id, row in active.items():

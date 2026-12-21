@@ -33,7 +33,8 @@ def main(argv=None) -> int:
     paths = build.Paths(pathlib.Path(args.out), pathlib.Path(args.cache),
                         ROOT / "data" / "regions_v1.json", ROOT / "data" / "employment_types.json")
     try:
-        stats = build.run(ApiClient(key), paths, today, now)
+        log = (lambda message: print(message, file=sys.stderr)) if args.verbose else None
+        stats = build.run(ApiClient(key), paths, today, now, log=log)
     except (ApiError, build.GuardError, ValueError) as exc:
         print(redact(f"error: {exc}", key), file=sys.stderr)
         return 1

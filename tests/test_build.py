@@ -1,11 +1,14 @@
 import json
 import pathlib
+import shutil
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from helpers import FakeResponse, ROOT, read
+from sjob import build as build_mod
 from sjob import cache as cache_mod
 from sjob.api import ApiError
 from sjob.build import GuardError, Paths, guard, is_active, run, to_output_item
@@ -53,6 +56,7 @@ def job(job_id, frdd="20261218", **extra):
 class BuildTest(unittest.TestCase):
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.paths = Paths(self.dir / "jobs.json", self.dir / "cache.json",
                            ROOT / "data" / "regions_v1.json", ROOT / "data" / "employment_types.json")
         self.sleeps = []
@@ -337,6 +341,99 @@ class BuildTest(unittest.TestCase):
         data = json.loads(self.paths.jobs.read_text(encoding="utf-8"))
         self.assertEqual(list(data), ["schemaVersion", "generatedAt", "count", "items"])
         self.assertEqual(data["schemaVersion"], 1)
+
+    def cached(self, **link):
+        return {"phone": None, "headcount": None, "target": None, "linkOk": True, "linkErrorStreak": 0,
+                "linkCheckedAt": None, "detailFetchedAt": NOW.isoformat(timespec="seconds"), **link}
+
+    def test_link_checks_capped_at_60_per_run(self):
+        calls = []
+
+        def opener(r, timeout=None):
+            calls.append(r.full_url)
+            return FakeResponse(read("work24_ok.html"))
+
+        stats = self.go(self.one_page(*[job(f"J{i:03d}") for i in range(70)]), link_opener=opener)
+        self.assertEqual(build_mod.LINK_CHECKS_PER_RUN, 60)
+        self.assertEqual(len(calls), 60)
+        self.assertEqual(stats["linksChecked"], 60)
+        self.assertEqual(stats["linksSkippedByCap"], 10)
+        self.assertEqual(stats["linksSkippedByBreaker"], 0)
+
+    def test_link_check_order_streak1_then_never_then_oldest(self):
+        def stamp(days):
+            return (NOW - timedelta(days=days)).isoformat(timespec="seconds")
+
+        cache_mod.save(self.paths.cache, {
+            "OLD": self.cached(linkCheckedAt=stamp(9)),
+            "NEWER": self.cached(linkCheckedAt=stamp(4)),
+            "NEVER": self.cached(),
+            "S1": self.cached(linkErrorStreak=1, linkOk=True, linkCheckedAt=stamp(0)),
+        })
+        opener = self.seq_opener("work24_ok.html")
+        with mock.patch.object(build_mod, "LINK_CHECKS_PER_RUN", 3):
+            stats = self.go(self.one_page(job("NEWER"), job("NEVER"), job("OLD"), job("S1")), link_opener=opener)
+        order = [u.split("wantedAuthNo=")[1].split("&")[0] for u in opener.calls]
+        self.assertEqual(order, ["S1", "NEVER", "OLD"])
+        self.assertEqual(stats["linksSkippedByCap"], 1)
+
+    def test_link_checks_stop_after_5_unknown_in_a_row(self):
+        calls = []
+
+        def down(r, timeout=None):
+            calls.append(r.full_url)
+            raise TimeoutError()
+
+        stats = self.go(self.one_page(*[job(f"J{i}") for i in range(10)]), link_opener=down)
+        self.assertEqual(build_mod.LINK_UNKNOWN_BREAKER, 5)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(stats["linksChecked"], 5)
+        self.assertEqual(stats["linksSkippedByBreaker"], 5)
+        self.assertEqual(stats["linksSkippedByCap"], 0)
+
+    def test_capped_items_keep_cached_state(self):
+        old = (NOW - timedelta(days=9)).isoformat(timespec="seconds")
+        cache_mod.save(self.paths.cache, {
+            "S1": self.cached(linkErrorStreak=1, linkCheckedAt=old),
+            "HID": self.cached(linkErrorStreak=2, linkOk=False, linkCheckedAt=old),
+            "GOOD": self.cached(linkCheckedAt=old),
+        })
+        with mock.patch.object(build_mod, "LINK_CHECKS_PER_RUN", 1):
+            self.go(self.one_page(job("S1"), job("HID"), job("GOOD")))
+        items = {i["id"]: i for i in json.loads(self.paths.jobs.read_text(encoding="utf-8"))["items"]}
+        self.assertIsNone(items["HID"]["sourceUrl"])
+        self.assertEqual(items["GOOD"]["sourceUrl"], source_url("GOOD"))
+        entry = cache_mod.load(self.paths.cache)["HID"]
+        self.assertEqual((entry["linkErrorStreak"], entry["linkCheckedAt"]), (2, old))
+
+    def test_max_pages_exhausted_is_guard_error(self):
+        self.go(self.one_page(job("A")))
+        previous = self.paths.jobs.read_bytes()
+        client = FakeClient([list_xml([job("A")], total=5000), list_xml([job("B")], total=5000),
+                             list_xml([job("C")], total=5000)])
+        with self.assertRaises(GuardError):
+            self.go(client, max_pages=2)
+        self.assertEqual(self.paths.jobs.read_bytes(), previous)
+
+    def test_bad_link_checked_at_is_due(self):
+        cache_mod.save(self.paths.cache, {
+            "BAD": self.cached(linkCheckedAt="not-a-date"),
+            "NAIVE": self.cached(linkCheckedAt="2026-12-21T08:00:00"),
+            "FRESH": self.cached(linkCheckedAt=NOW.isoformat(timespec="seconds")),
+        })
+        opener = self.seq_opener("work24_ok.html")
+        self.go(self.one_page(job("BAD"), job("NAIVE"), job("FRESH")), link_opener=opener)
+        checked = sorted(u.split("wantedAuthNo=")[1].split("&")[0] for u in opener.calls)
+        self.assertEqual(checked, ["BAD", "NAIVE"])
+
+    def test_verbose_log_has_no_url_or_key(self):
+        lines = []
+        run(self.one_page(job("A")), self.paths, TODAY, NOW, link_opener=OK_PAGE, sleep=lambda s: None,
+            log=lines.append)
+        text = "\n".join(lines)
+        self.assertIn("pages", text)
+        self.assertIn("links", text)
+        self.assertNotIn("http", text)
 
 
 if __name__ == "__main__":
