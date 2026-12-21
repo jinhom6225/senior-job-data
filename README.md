@@ -69,4 +69,3 @@ Settings > Secrets and variables > Actions:
 python -I -m unittest discover -s tests -v
 DATA_GO_KR_API_KEY=... python -I scripts/build_jobs.py --verbose
 ```
-# senior-job-data
