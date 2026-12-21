@@ -45,7 +45,9 @@ class WorkflowRules(unittest.TestCase):
             for line in read(name).splitlines():
                 if "DATA_GO_KR_API_KEY" in line and not line.lstrip().startswith("#"):
                     ok = "secrets.DATA_GO_KR_API_KEY" in line or re.match(
-                        r"\s*(DATA_GO_KR_API_KEY:\s*\$\{\{ secrets\.|if \[ -z \"\$DATA_GO_KR_API_KEY\"|.*::error::)", line
+                        r"\s*(DATA_GO_KR_API_KEY: \$\{\{ secrets\.DATA_GO_KR_API_KEY \}\}$"
+                        r"|if \[ -z \"\$DATA_GO_KR_API_KEY\" \]; then$"
+                        r'|echo "::error::Repository secret DATA_GO_KR_API_KEY is not set\. )', line
                     )
                     self.assertTrue(ok, f"{name}: {line}")
 
@@ -69,6 +71,16 @@ class WorkflowRules(unittest.TestCase):
         self.assertIn("workflow_dispatch", text)
         self.assertIn("force_fail", text)
         self.assertIn("::warning::", text)
+
+    def test_telegram_step_runs_always(self):
+        text = read("build-jobs.yml")
+        steps = re.split(r"\n\s*- name: ", text)
+        telegram = [s for s in steps if "TELEGRAM_BOT_TOKEN" in s and "api.telegram.org" in s]
+        self.assertTrue(telegram)
+        for step in telegram:
+            cond = re.search(r"(?s)\bif:\s*(.*?)\n\s*env:", step)
+            self.assertIsNotNone(cond)
+            self.assertIn("always()", cond.group(1))
 
     def test_push_uses_token_url_not_persisted_credentials(self):
         text = read("build-jobs.yml")
